@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Cámara iPhone - Clasificador</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 14px;
+      gap: 12px;
+    }
+    header {
+      width: 100%;
+      max-width: 540px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    h1 { font-size: 1.05rem; font-weight: 600; }
+    .badge {
+      font-size: 0.78rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #334155;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
+    .badge.warn { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+    .badge.err { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+
+    .viewer {
+      position: relative;
+      width: 100%;
+      max-width: 540px;
+      aspect-ratio: 4 / 3;
+      background: #020617;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid #334155;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+    }
+    canvas#overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .placeholder {
+      position: absolute;
+      text-align: center;
+      padding: 20px;
+      color: var(--muted);
+      font-size: 0.92rem;
+      line-height: 1.4;
+    }
+
+    .panel {
+      width: 100%;
+      max-width: 540px;
+      background: var(--card);
+      border-radius: 14px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      border: 1px solid #334155;
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    button {
+      appearance: none;
+      border: none;
+      border-radius: 10px;
+      padding: 12px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      color: #0f172a;
+      background: var(--accent);
+    }
+    button.secondary {
+      background: #334155;
+      color: var(--text);
+    }
+    .stats {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.9rem;
+      color: var(--muted);
+      gap: 8px;
+    }
+    .detected {
+      font-size: 0.98rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .error-msg {
+      font-size: 0.85rem;
+      color: #fca5a5;
+      display: none;
+      line-height: 1.35;
+    }
+    canvas#capture { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Cámara iPhone → PC</h1>
+    <span id="wsBadge" class="badge warn">Conectando...</span>
+  </header>
+
+  <div class="viewer" id="viewer">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="overlay"></canvas>
+    <div id="placeholder" class="placeholder">
+      Pulsa <strong>Iniciar cámara</strong> y permite el acceso a la cámara en Safari.
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="controls">
+      <button id="btnStart">Iniciar cámara</button>
+      <button id="btnFlip" class="secondary">Cambiar lente</button>
+    </div>
+    <div class="stats">
+      <span>Estado: <span id="colorText" class="detected">—</span></span>
+      <span id="fpsText">0 FPS</span>
+    </div>
+    <div id="errMsg" class="error-msg"></div>
+  </div>
+
+  <canvas id="capture"></canvas>
+
+  <script>
+    const video = document.getElementById("video");
+    const overlay = document.getElementById("overlay");
+    const octx = overlay.getContext("2d");
+    const canvas = document.getElementById("capture");
+    const ctx = canvas.getContext("2d", { willReadFrequently: false });
+    const wsBadge = document.getElementById("wsBadge");
+    const btnStart = document.getElementById("btnStart");
+    const btnFlip = document.getElementById("btnFlip");
+    const placeholder = document.getElementById("placeholder");
+    const colorText = document.getElementById("colorText");
+    const fpsText = document.getElementById("fpsText");
+    const errMsg = document.getElementById("errMsg");
+
+    let stream = null;
+    let ws = null;
+    let facingMode = "environment";
+    let streaming = false;
+    let encoding = false;
+    let framesSent = 0;
+    let lastFpsTick = performance.now();
+    let lastSend = 0;
+    const TARGET_INTERVAL_MS = 55;
+
+    function showError(msg) {
+      errMsg.style.display = msg ? "block" : "none";
+      errMsg.textContent = msg || "";
+    }
+
+    function setBadge(text, cls) {
+      wsBadge.textContent = text;
+      wsBadge.className = "badge " + cls;
+    }
+
+    function drawOverlay(data) {
+      const vw = overlay.clientWidth;
+      const vh = overlay.clientHeight;
+      if (!vw || !vh) return;
+      if (overlay.width !== vw || overlay.height !== vh) {
+        overlay.width = vw;
+        overlay.height = vh;
+      }
+      octx.clearRect(0, 0, vw, vh);
+
+      const frameSize = data.frameSize;
+      if (!frameSize || !frameSize[0] || !frameSize[1]) return;
+      const scale = Math.min(vw / frameSize[0], vh / frameSize[1]);
+      const dispW = frameSize[0] * scale;
+      const dispH = frameSize[1] * scale;
+      const offX = (vw - dispW) / 2;
+      const offY = (vh - dispH) / 2;
+
+      if (Array.isArray(data.boxes) && data.boxes.length > 0) {
+        octx.font = "600 12px -apple-system, sans-serif";
+        for (const box of data.boxes) {
+          const x = offX + box.rect[0] * scale;
+          const y = offY + box.rect[1] * scale;
+          const w = box.rect[2] * scale;
+          const h = box.rect[3] * scale;
+          octx.strokeStyle = box.color || "#ffffff";
+          octx.lineWidth = box.active ? 3 : 2;
+          octx.setLineDash(box.dashed ? [6, 4] : []);
+          octx.strokeRect(x, y, w, h);
+          if (box.label) {
+            octx.fillStyle = box.color || "#ffffff";
+            octx.fillText(box.label, x + 2, Math.max(14, y - 4));
+          }
+        }
+        octx.setLineDash([]);
+      } else if (data.roi) {
+        octx.strokeStyle = "rgba(255,255,255,0.85)";
+        octx.lineWidth = 2;
+        octx.setLineDash([6, 4]);
+        octx.strokeRect(
+          offX + data.roi[0] * scale,
+          offY + data.roi[1] * scale,
+          data.roi[2] * scale,
+          data.roi[3] * scale
+        );
+        octx.setLineDash([]);
+      }
+    }
+
+    function connectWS() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(`${proto}://${location.host}/ws`);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = () => {
+        setBadge("PC conectado", "ok");
+        showError("");
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          colorText.textContent = data.nombre || "Sin cubo";
+          if (video.videoWidth > 0) drawOverlay(data);
+        } catch (_) {}
+      };
+
+      ws.onclose = () => {
+        setBadge("Reconectando...", "warn");
+        setTimeout(connectWS, 1500);
+      };
+
+      ws.onerror = () => {
+        setBadge("Error WS", "err");
+      };
+    }
+
+    async function startCamera() {
+      showError("");
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showError("Safari bloqueó la cámara porque la página no está en HTTPS confiable. Acepta el certificado en 'Mostrar detalles -> visitar este sitio web'.");
+        return;
+      }
+
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        stream = null;
+      }
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 640 },
+            height: { ideal: 480 }
+          },
+          audio: false
+        });
+
+        video.srcObject = stream;
+        await video.play();
+        placeholder.style.display = "none";
+        btnStart.textContent = "Reiniciar cámara";
+
+        if (!streaming) {
+          streaming = true;
+          requestAnimationFrame(sendLoop);
+        }
+      } catch (err) {
+        showError(`No se pudo abrir la cámara (${err.name}): ${err.message}`);
+      }
+    }
+
+    function sendLoop(now) {
+      if (!streaming) return;
+      requestAnimationFrame(sendLoop);
+
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!video.videoWidth || !video.videoHeight) return;
+      if (encoding || ws.bufferedAmount > 131072) return;
+      if (now - lastSend < TARGET_INTERVAL_MS) return;
+
+      lastSend = now;
+      const targetW = Math.min(640, video.videoWidth);
+      const targetH = Math.round((video.videoHeight / video.videoWidth) * targetW);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
+      ctx.drawImage(video, 0, 0, targetW, targetH);
+      encoding = true;
+      canvas.toBlob(
+        (blob) => {
+          encoding = false;
+          if (blob && ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(blob);
+            framesSent++;
+            const dt = performance.now() - lastFpsTick;
+            if (dt >= 1000) {
+              fpsText.textContent = `${Math.round((framesSent * 1000) / dt)} FPS`;
+              framesSent = 0;
+              lastFpsTick = performance.now();
+            }
+          }
+        },
+        "image/jpeg",
+        0.72
+      );
+    }
+
+    btnStart.addEventListener("click", startCamera);
+    btnFlip.addEventListener("click", () => {
+      facingMode = facingMode === "environment" ? "user" : "environment";
+      startCamera();
+    });
+
+    connectWS();
+  </script>
+</body>
+</html>
